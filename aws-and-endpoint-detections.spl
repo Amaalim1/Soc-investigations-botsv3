@@ -1,0 +1,42 @@
+# Detections from the BOTS v3 investigations
+# Lines starting with # are notes, not SPL.
+
+# 1. Bucket ACL granting access to everyone (Incident 01)
+# Built on the search used in the investigation (rex pattern tested). Extended to also catch AuthenticatedUsers.
+# False positives: intentionally public buckets such as static websites. Allow-list those by bucket name.
+index=* sourcetype=aws:cloudtrail eventName=PutBucketAcl
+| rex max_match=0 field=_raw "(?<group>AllUsers|AuthenticatedUsers)\"[^}]*\}, \"Permission\": \"(?<perm>[A-Z_]+)\""
+| where isnotnull(group)
+| table _time userIdentity.userName sourceIPAddress requestParameters.bucketName group perm
+
+# 2. One identity with many errors from several IPs in 15 minutes (Incident 01)
+# Thresholds are starting points (the investigated key made 629 failed calls from 4 IPs). Tune for your environment.
+# Not yet run as a scheduled rule.
+index=* sourcetype=aws:cloudtrail errorCode=*
+| bin _time span=15m
+| stats count dc(sourceIPAddress) as ips values(sourceIPAddress) as source_ips by _time, userIdentity.userName
+| where count>50 AND ips>=2
+
+# 3. Successful AWS console login without MFA (Incident 01)
+# Field names taken from the investigation's ConsoleLogin search.
+# False positives: break-glass accounts. Allow-list them.
+index=* sourcetype=aws:cloudtrail eventName=ConsoleLogin additionalEventData.MFAUsed=No responseElements.ConsoleLogin=Success
+| table _time userIdentity.userName sourceIPAddress userAgent
+
+# 4. Azure AD sign-in from a scripting client without MFA (Incident 02)
+# Parses the raw JSON seen in the investigation. Not yet run as a scheduled rule.
+# False positives: known collectors and automation. Allow-list by source IP and account.
+index=* sourcetype=ms:aad:signin "Python"
+| rex field=_raw "\"userPrincipalName\": \"(?<upn>[^\"]+)\""
+| rex field=_raw "\"ipAddress\": \"(?<src_ip>[^\"]+)\""
+| rex field=_raw "\"mfaRequired\": (?<mfa_required>true|false)"
+| where mfa_required="false"
+| table _time upn src_ip
+
+# 5. Endpoint protection blocks from programs other than the allow-listed forwarder (Incident 02)
+# The extraction (rex) is the one used in the investigation. The final filter is the tuned part.
+index=* sourcetype=symantec:ep:behavior:file
+| rex "^(?<ts>[^,]+),(?<severity>[^,]+),(?<endpoint>[^,]+),(?<endpoint_ip>[^,]+),(?<action>[^,]+),(?<rule_text>[^,]+),(?<operation>[^,]+),Begin: [^,]+,End: [^,]+,Rule: (?<rule>[^,]+),(?<pid>\d+),(?<caller>[^,]+),\d+,[^,]+,(?<target>[^,]+),User: (?<user>[^,]+),"
+| where NOT like(caller, "%SplunkUniversalForwarder%")
+| stats count values(target) as targets by endpoint, endpoint_ip, rule, caller
+| sort - count
